@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$source_dir"
+
+output=${1:?Specify an output directory}
+jobs=${JOBS:-$(nproc)}
+source_commit=$(git rev-parse HEAD)
+quarx_base=e4cc90e1253faecc5ff29d1187ae1808ea404f04
+openwrt_base=ecd9120f0451920fd277c717fa06cc358d553409
+base_kernel='6.18.60~e09e0ab8f31e117b6989f858bf366c8e-r1'
+helper=package/utils/luci-app-be7000-wifi/root/usr/libexec/be7000-wifi
+llvm_version=$(sed -n 's/^PKG_VERSION:=//p' tools/llvm-bpf/Makefile)
+
+test "$source_commit" = "${GITHUB_SHA:-$source_commit}"
+bash -n "$helper"
+mkdir -p "$output"
+output=$(cd "$output" && pwd)
+printf 'r38468+136-%.10s\n' "$source_commit" > version
+
+# The local build can use OpenWrt's source toolchain without an archive.
+llvm_mode=source
+llvm_sha=$(sed -n 's/^PKG_HASH:=//p' tools/llvm-bpf/Makefile)
+if [[ -n "${LLVM_BPF_ARCHIVE:-}" ]]; then
+    printf '%s  %s\n' "${BE7000_BPF_SHA256:?Missing prebuilt compiler checksum}" "$LLVM_BPF_ARCHIVE" | sha256sum -c
+    tar --zstd -xf "$LLVM_BPF_ARCHIVE"
+    test "$(cat llvm-bpf/.llvm-version)" = "$llvm_version"
+    llvm-bpf/bin/clang --target=bpf -x c -c /dev/null -o /dev/null
+    llvm_mode=prebuilt
+    llvm_sha=$BE7000_BPF_SHA256
+fi
+
+cp lab/be7000/feeds.pinned feeds.conf
+./scripts/feeds update -a
+install -m 0644 lab/be7000/902-pf-ring-bind-sockaddr-unsized.patch \
+    feeds/packages/libs/libpfring/patches/
+./scripts/feeds install -a
+bash package/utils/luci-app-be7000-wifi/prepare-luci.sh .
+cp config.be7000-nand .config
+if [[ -n "${BE7000_CCACHE_DIR:-}" ]]; then
+    printf '\nCONFIG_CCACHE=y\nCONFIG_CCACHE_DIR="%s"\n' "$BE7000_CCACHE_DIR" >> .config
+fi
+make defconfig
+grep -Fx 'CONFIG_TARGET_qualcommbe_ipq95xx_DEVICE_xiaomi_be7000-nand=y' .config
+if [[ "$llvm_mode" == prebuilt ]]; then
+    grep -Fx 'CONFIG_USE_LLVM_PREBUILT=y' .config
+else
+    grep -Fx 'CONFIG_USE_LLVM_BUILD=y' .config
+fi
+
+make download -j"$jobs"
+make -j"$jobs" V=s
+
+installed_helper=$(find build_dir -path '*/root-qualcommbe/usr/libexec/be7000-wifi' -type f -print -quit)
+test -n "$installed_helper"
+cmp "$helper" "$installed_helper"
+
+images=bin/targets/qualcommbe/ipq95xx
+test -s "$images/packages/kernel-$base_kernel.apk"
+sysupgrade=$(find "$images" -maxdepth 1 -name '*-xiaomi_be7000-nand-squashfs-sysupgrade.bin')
+factory=$(find "$images" -maxdepth 1 -name '*-xiaomi_be7000-nand-squashfs-factory.ubi')
+test -s "$sysupgrade"
+test -s "$factory"
+fwtool=staging_dir/host/bin/fwtool
+"$fwtool" -q -i "$output/sysupgrade-metadata.json" "$sysupgrade"
+jq -e '.supported_devices | index("xiaomi,be7000-nand")' "$output/sysupgrade-metadata.json"
+install -m 0644 "$sysupgrade" "$factory" "$output/"
+find "$images" -maxdepth 1 -name '*-xiaomi_be7000-nand-*.manifest' -exec cp '{}' "$output/" ';'
+cp .config "$output/config.buildinfo"
+cp version lab/be7000/feeds.pinned "$output/"
+printf '%s\n' "$source_commit" > "$output/source-commit.txt"
+printf '%s\n' "$quarx_base" > "$output/quarx-base-commit.txt"
+printf '%s\n' "$openwrt_base" > "$output/openwrt-base-commit.txt"
+printf '%s\n' "$base_kernel" > "$output/kernel-abi.txt"
+printf 'mode=%s\nversion=%s\nsha256=%s\n' "$llvm_mode" "$llvm_version" "$llvm_sha" > "$output/llvm-bpf.txt"
+(
+    cd "$output"
+    sha256sum -- *.bin *.ubi > SHA256SUMS
+)
