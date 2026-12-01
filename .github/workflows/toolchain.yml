@@ -11,6 +11,7 @@ on:
       - 'toolchain/**'
     branches-ignore:
       - master
+      - be7000-dev
 
 permissions:
   contents: read

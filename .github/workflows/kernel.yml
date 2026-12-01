@@ -19,6 +19,7 @@ on:
       - 'target/linux/**'
     branches-ignore:
       - master
+      - be7000-dev
   workflow_dispatch:
 
 permissions:
