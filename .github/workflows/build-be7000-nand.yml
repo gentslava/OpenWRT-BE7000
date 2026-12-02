@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 360
     env:
       BE7000_BPF_FILENAME: llvm-bpf-22.1.3.Linux-x86_64.tar.zst
-      BE7000_BPF_SHA256: 34b223b3e89f55eb3f680c214a22795ae8b80e0a98bee6162cf5cc90b110dc13
+      BE7000_BPF_SHA256: 39547d7089ce8570049aa6c12f26a61873ae48c6636e2ecf1b3400a514170be1
     steps:
       - uses: actions/checkout@v4
         with:
