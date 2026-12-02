@@ -17,7 +17,7 @@ test "$source_commit" = "${GITHUB_SHA:-$source_commit}"
 bash -n "$helper"
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-printf 'r38468+136-%.10s\n' "$source_commit" > version
+printf 'r38468+138-%.10s\n' "$source_commit" > version
 
 # The local build can use OpenWrt's source toolchain without an archive.
 llvm_mode=source
@@ -55,6 +55,13 @@ make -j"$jobs" V=s
 installed_helper=$(find build_dir -path '*/root-qualcommbe/usr/libexec/be7000-wifi' -type f -print -quit)
 test -n "$installed_helper"
 cmp "$helper" "$installed_helper"
+
+nand_marker=$(find build_dir -path "*/root/etc/be7000-nand-layout" -type f -print -quit)
+test -n "$nand_marker"
+nand_root=$(dirname "$(dirname "$nand_marker")")
+test "$(cat "$nand_root/etc/modules.d/qcom-ppe-offload")" = "qcom-ppe tx_bql=1"
+test -s "$nand_root/lib/modules/6.18.60/ath12k.ko"
+grep -aFq 'failed to set congestion control MAX MSDUS' "$nand_root/lib/modules/6.18.60/ath12k.ko"
 
 images=bin/targets/qualcommbe/ipq95xx
 test -s "$images/packages/kernel-$base_kernel.apk"
