@@ -17,7 +17,7 @@ test "$source_commit" = "${GITHUB_SHA:-$source_commit}"
 bash -n "$helper"
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-printf 'r38468+138-%.10s\n' "$source_commit" > version
+printf 'r38468+139-%.10s\n' "$source_commit" > version
 
 # The local build can use OpenWrt's source toolchain without an archive.
 llvm_mode=source
@@ -62,6 +62,10 @@ nand_root=$(dirname "$(dirname "$nand_marker")")
 test "$(cat "$nand_root/etc/modules.d/qcom-ppe-offload")" = "qcom-ppe tx_bql=1"
 test -s "$nand_root/lib/modules/6.18.60/ath12k.ko"
 grep -aFq 'failed to set congestion control MAX MSDUS' "$nand_root/lib/modules/6.18.60/ath12k.ko"
+# Both modules must carry the reviewed AQL descriptor ownership interface.
+test -s "$nand_root/lib/modules/6.18.60/ath12k_wifi7.ko"
+grep -aFq 'ath12k_dp_tx_complete_txbuf' "$nand_root/lib/modules/6.18.60/ath12k.ko"
+grep -aFq 'ath12k_dp_tx_complete_txbuf' "$nand_root/lib/modules/6.18.60/ath12k_wifi7.ko"
 
 images=bin/targets/qualcommbe/ipq95xx
 test -s "$images/packages/kernel-$base_kernel.apk"

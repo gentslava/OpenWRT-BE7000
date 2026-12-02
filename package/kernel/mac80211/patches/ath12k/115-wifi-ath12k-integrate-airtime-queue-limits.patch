@@ -1,0 +1,1079 @@
+From: Vyacheslav Scherbinin <gentslava@mail.ru>
+Subject: [PATCH] wifi: ath12k: integrate airtime queue limits
+
+Keep Ethernet encapsulation and MLO while retaining excess backlog in
+mac80211 TXQs. Return each airtime charge on completion, refusal or
+recovery using the original station identity, and refill queued work
+when completions return airtime or shared descriptor resources.
+
+Serialize descriptor publication and snapshot/recycle, keep networking
+callbacks outside pool locks, follow TCL retry capacity, and share the
+NAPI packet budget with RX while preserving REO/refill service. Use the
+actual peer link for fallback NSS.
+
+Adapt the flow-control and AQL designs submitted upstream by Jose
+Ignacio Tornos Martinez and Julius Bairaktaris. This is a source-reviewed
+ath12k adaptation; full NAND build and cold-boot acceptance are pending.
+Existing PHY features, ring sizes and default AQL limits are preserved.
+
+Link: https://lore.kernel.org/all/20261021060931.249629-1-jtornosm@redhat.com/
+Link: https://lore.kernel.org/all/20261128234039.2255455-1-julius@bairaktaris.de/
+Signed-off-by: Vyacheslav Scherbinin <gentslava@mail.ru>
+---
+
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -180,6 +180,8 @@
+ 	u32 grp_id;
+ 	u64 timestamp;
+ 	bool napi_enabled;
++	/* Alternate classes if a shared NAPI poll only has one unit. */
++	bool tx_budget_next;
+ 	struct napi_struct napi;
+ 	struct net_device *napi_ndev;
+ };
+@@ -524,6 +526,8 @@
+ };
+ 
+ struct ath12k_sta {
++	/* Stable for this mac80211 station, including firmware recovery. */
++	u64 tx_cookie;
+ 	struct ath12k_vif *ahvif;
+ 	enum hal_pn_type pn_type;
+ 	struct ath12k_link_sta deflink;
+@@ -802,6 +806,10 @@
+ 	DECLARE_BITMAP(free_ml_peer_id_map, ATH12K_MAX_MLO_PEERS);
+ 
+ 	struct ath12k_dp_hw dp_hw;
++
++	/* One mac80211 scheduling round per hardware/access category. */
++	spinlock_t txq_lock[IEEE80211_NUM_ACS];
++	atomic64_t tx_sta_cookie;
+ 
+ 	/* Keep last */
+ 	struct ath12k radio[] __aligned(sizeof(void *));
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -974,6 +974,7 @@
+ 	struct ath12k_skb_cb *skb_cb;
+ 	struct sk_buff *skb;
+ 	struct ath12k *ar;
++	LIST_HEAD(tx_pending);
+ 	int i, j;
+ 	u32 pool_id, tx_spt_page;
+ 
+@@ -1019,12 +1020,16 @@
+ 
+ 	page_frag_cache_drain(&dp->rx_refill_buf_ring.frag_cache);
+ 
++	/* RCU covers VIF lookup from used descriptors through their status. */
++	rcu_read_lock();
+ 	/* TX Descriptor cleanup */
+ 	for (i = 0; i < ATH12K_HW_MAX_QUEUES; i++) {
+ 		spin_lock_bh(&dp->tx_desc_lock[i]);
+-
+-		list_for_each_entry_safe(tx_desc_info, tmp1,
+-					 &dp->tx_desc_used_list[i], list) {
++		list_splice_init(&dp->tx_desc_used_list[i], &tx_pending);
++		spin_unlock_bh(&dp->tx_desc_lock[i]);
++
++		/* Completion/status and skb destructors may reenter networking. */
++		list_for_each_entry_safe(tx_desc_info, tmp1, &tx_pending, list) {
+ 			list_del(&tx_desc_info->list);
+ 			skb = tx_desc_info->skb;
+ 
+@@ -1052,11 +1057,15 @@
+ 
+ 			dma_unmap_single(ab->dev, ATH12K_SKB_CB(skb)->paddr,
+ 					 skb->len, DMA_TO_DEVICE);
+-			dev_kfree_skb_any(skb);
+-		}
+-
+-		spin_unlock_bh(&dp->tx_desc_lock[i]);
+-	}
++			if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
++				dev_kfree_skb_any(skb);
++			else
++				ath12k_dp_tx_drop(tx_desc_info->peer.hw,
++						  ath12k_dp_tx_find_sta(&tx_desc_info->peer), skb);
++		}
++	}
++
++	rcu_read_unlock();
+ 
+ 	if (dp->txbaddr) {
+ 		for (pool_id = 0; pool_id < ATH12K_HW_MAX_QUEUES; pool_id++) {
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -343,7 +343,17 @@
+ 	   reserved	: 4;
+ };
+ 
++/* No station pointer is retained across a TX completion. */
++struct ath12k_tx_peer {
++	struct ieee80211_hw *hw;
++	struct ieee80211_vif *vif;
++	u64 sta_cookie;
++	u8 sta_addr[ETH_ALEN];
++	u8 vif_addr[ETH_ALEN];
++};
++
+ struct ath12k_tx_desc_info {
++	struct ath12k_tx_peer peer;
+ 	struct list_head list;
+ 	struct sk_buff *skb;
+ 	struct sk_buff *skb_ext_desc;
+@@ -353,6 +363,7 @@
+ };
+ 
+ struct ath12k_tx_desc_params {
++	struct ath12k_tx_peer peer;
+ 	struct sk_buff *skb;
+ 	struct sk_buff *skb_ext_desc;
+ 	u8 mac_id;
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.c
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
+@@ -223,6 +223,7 @@
+ 	}
+ 	return arsta;
+ }
++EXPORT_SYMBOL_GPL(ath12k_dp_link_peer_to_link_sta);
+ 
+ static int ath12k_dp_link_peer_rhash_addr_tbl_init(struct ath12k_dp *dp)
+ {
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -87,11 +87,29 @@
+ 				u8 pool_id)
+ {
+ 	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
++	tx_desc->skb = NULL;
+ 	tx_desc->skb_ext_desc = NULL;
+ 	list_move_tail(&tx_desc->list, &dp->tx_desc_free_list[pool_id]);
+ 	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_release_txbuf);
++
++void ath12k_dp_tx_complete_txbuf(struct ath12k_dp *dp,
++				 struct ath12k_tx_desc_info *desc,
++				 struct ath12k_tx_desc_params *params)
++{
++	lockdep_assert_in_rcu_read_lock();
++	spin_lock_bh(&dp->tx_desc_lock[desc->pool_id]);
++	params->peer = desc->peer;
++	params->mac_id = desc->mac_id;
++	params->skb = desc->skb;
++	params->skb_ext_desc = desc->skb_ext_desc;
++	desc->skb = NULL;
++	desc->skb_ext_desc = NULL;
++	list_move_tail(&desc->list, &dp->tx_desc_free_list[desc->pool_id]);
++	spin_unlock_bh(&dp->tx_desc_lock[desc->pool_id]);
++}
++EXPORT_SYMBOL(ath12k_dp_tx_complete_txbuf);
+ 
+ struct ath12k_tx_desc_info *ath12k_dp_tx_assign_buffer(struct ath12k_dp *dp,
+ 						       u8 pool_id)
+@@ -108,6 +126,8 @@
+ 		return NULL;
+ 	}
+ 
++	desc->skb = NULL;
++	memset(&desc->peer, 0, sizeof(desc->peer));
+ 	list_move_tail(&desc->list, &dp->tx_desc_used_list[pool_id]);
+ 	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+ 
+@@ -183,6 +203,49 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_align_payload);
+ 
++/* The caller holds RCU before taking a descriptor out of the used list.
++ * A replacement association with the same address must not get old credit.
++ */
++struct ieee80211_sta *ath12k_dp_tx_find_sta(const struct ath12k_tx_peer *peer)
++{
++	struct ieee80211_sta *sta;
++
++	lockdep_assert_in_rcu_read_lock();
++	if (!peer->sta_cookie)
++		return NULL;
++
++	/* A link vdev can be removed while its MLD station remains alive.
++	 * Identity lookup must not depend on the cleared VIF pointer.
++	 */
++	sta = ieee80211_find_sta_by_ifaddr(peer->hw, peer->sta_addr, peer->vif_addr);
++	if (!sta || READ_ONCE(ath12k_sta_to_ahsta(sta)->tx_cookie) !=
++		    peer->sta_cookie)
++		return NULL;
++
++	return sta;
++}
++EXPORT_SYMBOL(ath12k_dp_tx_find_sta);
++
++/* As in ath11k AQL v7: report the original station even for an 802.3
++ * failure. With no live station, status_ext still returns global/AC credit.
++ * Omitting status info avoids updating station statistics for a drop.
++ */
++void ath12k_dp_tx_drop(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
++		       struct sk_buff *skb)
++{
++	LIST_HEAD(free_list);
++	struct ieee80211_tx_status status = {
++		.sta = sta,
++		.skb = skb,
++		.free_list = &free_list,
++	};
++
++	ieee80211_tx_status_ext(hw, &status);
++	skb_list_del_init(skb);
++	dev_kfree_skb_any(skb);
++}
++EXPORT_SYMBOL(ath12k_dp_tx_drop);
++
+ void ath12k_dp_tx_free_txbuf(struct ath12k_dp *dp,
+ 			     struct dp_tx_ring *tx_ring,
+ 			     struct ath12k_tx_desc_params *desc_params)
+@@ -205,9 +268,10 @@
+ 
+ 	dp_pdev = ath12k_dp_to_pdev_dp(dp, pdev_idx);
+ 
+-	ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
+-
+-	if (atomic_dec_and_test(&dp_pdev->num_tx_pending))
++	ath12k_dp_tx_drop(desc_params->peer.hw,
++			  ath12k_dp_tx_find_sta(&desc_params->peer), msdu);
++
++	if (dp_pdev && atomic_dec_and_test(&dp_pdev->num_tx_pending))
+ 		wake_up(&dp_pdev->tx_empty_waitq);
+ }
+ EXPORT_SYMBOL(ath12k_dp_tx_free_txbuf);
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.h
+@@ -14,6 +14,9 @@
+ 	s8 ack_rssi;
+ };
+ 
++struct ieee80211_sta *ath12k_dp_tx_find_sta(const struct ath12k_tx_peer *peer);
++void ath12k_dp_tx_drop(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
++		       struct sk_buff *skb);
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id);
+ enum hal_tcl_encap_type
+ ath12k_dp_tx_get_encap_type(struct ath12k_base *ab, struct sk_buff *skb);
+@@ -24,6 +27,9 @@
+ void ath12k_dp_tx_release_txbuf(struct ath12k_dp *dp,
+ 				struct ath12k_tx_desc_info *tx_desc,
+ 				u8 pool_id);
++void ath12k_dp_tx_complete_txbuf(struct ath12k_dp *dp,
++				 struct ath12k_tx_desc_info *desc,
++				 struct ath12k_tx_desc_params *params);
+ struct ath12k_tx_desc_info *ath12k_dp_tx_assign_buffer(struct ath12k_dp *dp,
+ 						       u8 pool_id);
+ void ath12k_dp_tx_free_txbuf(struct ath12k_dp *dp,
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -390,6 +390,7 @@
+ 	else
+ 		return ((srng->ring_size - hp + tp) / srng->entry_size) - 1;
+ }
++EXPORT_SYMBOL(ath12k_hal_srng_src_num_free);
+ 
+ void *ath12k_hal_srng_src_next_peek(struct ath12k_base *ab,
+ 				    struct hal_srng *srng)
+--- a/drivers/net/wireless/ath/ath12k/hw.h
++++ b/drivers/net/wireless/ath/ath12k/hw.h
+@@ -246,7 +246,7 @@
+ 	int (*mac_id_to_pdev_id)(const struct ath12k_hw_params *hw, int mac_id);
+ 	int (*mac_id_to_srng_id)(const struct ath12k_hw_params *hw, int mac_id);
+ 	int (*rxdma_ring_sel_config)(struct ath12k_base *ab);
+-	u8 (*get_ring_selector)(struct sk_buff *skb);
++	u8 (*get_ring_selector)(u8 ac);
+ 	bool (*dp_srng_is_tx_comp_ring)(int ring_num);
+ 	bool (*is_frame_link_agnostic)(struct ath12k_link_vif *arvif,
+ 				       struct ieee80211_mgmt *mgmt);
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -7767,7 +7767,11 @@
+ 	 */
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+ 	    new_state == IEEE80211_STA_NONE) {
++		u64 tx_cookie = ahsta->tx_cookie;
++
+ 		memset(ahsta, 0, sizeof(*ahsta));
++		/* Reconfiguration reuses this station after firmware recovery. */
++		ahsta->tx_cookie = tx_cookie ?: atomic64_inc_return(&ah->tx_sta_cookie);
+ 		ahsta->free_logical_link_idx_map = U16_MAX;
+ 
+ 		arsta = &ahsta->deflink;
+@@ -10909,8 +10913,10 @@
+ 				continue;
+ 
+ 			skb_cb = ATH12K_SKB_CB(skb);
+-			if (skb_cb->vif == vif)
++			if (skb_cb->vif == vif) {
+ 				skb_cb->vif = NULL;
++				tx_desc_info->peer.vif = NULL;
++			}
+ 		}
+ 
+ 		spin_unlock_bh(&dp->tx_desc_lock[i]);
+@@ -14961,6 +14967,7 @@
+ 	hw->extra_tx_headroom = ab->hw_params->iova_mask;
+ 
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
++	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AQL);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_ACK_SIGNAL_SUPPORT);
+ 	if (test_bit(WMI_TLV_SERVICE_BSS_COLOR_OFFLOAD,
+@@ -15369,6 +15376,9 @@
+ 	ah->num_radio = num_pdev_map;
+ 
+ 	mutex_init(&ah->hw_mutex);
++	atomic64_set(&ah->tx_sta_cookie, 0);
++	for (i = 0; i < IEEE80211_NUM_ACS; i++)
++		spin_lock_init(&ah->txq_lock[i]);
+ 	init_completion(&ah->peer_ml_id_done);
+ 
+ 	spin_lock_init(&ah->dp_hw.peer_lock);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp.c
+@@ -25,12 +25,47 @@
+ 	int work_done = 0;
+ 	int i = 0, j;
+ 	int tot_work_done = 0;
++	int poll_budget = budget, tx_budget;
++	bool shared_rx, tx_more = false;
+ 	enum dp_monitor_mode monitor_mode;
+ 	u8 ring_mask;
+ 
++	/* Budget-zero polls may complete TX skbs, but must not process RX. */
++	if (budget <= 0) {
++		if (dp->hw_params->ring_mask->tx[grp_id]) {
++			i = fls(dp->hw_params->ring_mask->tx[grp_id]) - 1;
++			ath12k_wifi7_dp_tx_completion_handler(dp, i, NAPI_POLL_WEIGHT);
++		}
++		return 0;
++	}
++
++	shared_rx = dp->hw_params->ring_mask->rx_err[grp_id] ||
++		    dp->hw_params->ring_mask->rx_wbm_rel[grp_id] ||
++		    dp->hw_params->ring_mask->rx[grp_id] ||
++		    dp->hw_params->ring_mask->rx_mon_status[grp_id] ||
++		    dp->hw_params->ring_mask->rx_mon_dest[grp_id] ||
++		    dp->hw_params->ring_mask->tx_mon_dest[grp_id];
++
+ 	if (dp->hw_params->ring_mask->tx[grp_id]) {
+-		i = fls(dp->hw_params->ring_mask->tx[grp_id]) - 1;
+-		ath12k_wifi7_dp_tx_completion_handler(dp, i);
++		tx_budget = shared_rx ? budget / 2 : budget;
++		if (shared_rx && budget == 1) {
++			tx_budget = irq_grp->tx_budget_next;
++			irq_grp->tx_budget_next = !irq_grp->tx_budget_next;
++		}
++
++		if (tx_budget) {
++			i = fls(dp->hw_params->ring_mask->tx[grp_id]) - 1;
++			work_done = ath12k_wifi7_dp_tx_completion_handler(dp, i,
++									  tx_budget);
++			tx_more = work_done == tx_budget;
++			budget -= work_done;
++			tot_work_done += work_done;
++			if (budget <= 0)
++				goto done;
++		} else {
++			/* Force another poll to give TX its turn at budget one. */
++			tx_more = true;
++		}
+ 	}
+ 
+ 	if (dp->hw_params->ring_mask->rx_err[grp_id]) {
+@@ -123,6 +158,12 @@
+ 		}
+ 	}
+ 
++	/* TODO: Implement handler for other interrupts */
++
++done:
++	/* QCN9274 group 3 shares TX with RX errors, REO and replenishment.
++	 * These control rings must run even when packet work fills the budget.
++	 */
+ 	if (dp->hw_params->ring_mask->reo_status[grp_id])
+ 		ath12k_wifi7_dp_rx_process_reo_status(dp);
+ 
+@@ -133,10 +174,8 @@
+ 		ath12k_dp_rx_bufs_replenish(dp, rx_ring, &list, 0);
+ 	}
+ 
+-	/* TODO: Implement handler for other interrupts */
+-
+-done:
+-	return tot_work_done;
++	/* A full TX quota can leave work even if shared RX was empty. */
++	return tx_more ? poll_budget : tot_work_done;
+ }
+ 
+ static struct ath12k_dp_arch_ops ath12k_wifi7_dp_arch_ops = {
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
+@@ -12,6 +12,7 @@
+ #include "hal_desc.h"
+ #include "hal.h"
+ #include "hal_tx.h"
++#include "hw.h"
+ 
+ static void
+ ath12k_wifi7_hal_tx_cmd_ext_desc_setup(struct ath12k_base *ab,
+@@ -61,7 +62,8 @@
+ 
+ /* TODO: Remove the export once this file is built with wifi7 ko */
+ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
+-		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
++		       struct ath12k_link_sta *arsta, struct ieee80211_sta *sta,
++		       struct sk_buff *skb,
+ 		       bool gsn_valid, int mcbc_gsn, bool is_mcast)
+ {
+ 	struct ath12k_dp *dp = dp_pdev->dp;
+@@ -111,7 +113,7 @@
+ 	 * If all rings are full, we drop the packet.
+ 	 * TODO: Add throttling logic when all rings are full
+ 	 */
+-	ring_selector = dp->hw_params->hw_ops->get_ring_selector(skb);
++	ring_selector = dp->hw_params->hw_ops->get_ring_selector(skb_get_queue_mapping(skb));
+ 
+ tcl_ring_sel:
+ 	tcl_ring_retry = false;
+@@ -288,8 +290,17 @@
+ 		ti.encrypt_type = HAL_ENCRYPT_TYPE_OPEN;
+ 	}
+ 
++	spin_lock_bh(&dp->tx_desc_lock[pool_id]);
++	tx_desc->peer.hw = ath12k_pdev_dp_to_hw(dp_pdev);
++	tx_desc->peer.vif = arvif->ahvif->vif;
++	ether_addr_copy(tx_desc->peer.vif_addr, arvif->ahvif->vif->addr);
++	if (sta) {
++		tx_desc->peer.sta_cookie = ath12k_sta_to_ahsta(sta)->tx_cookie;
++		ether_addr_copy(tx_desc->peer.sta_addr, sta->addr);
++	}
+ 	tx_desc->skb = skb;
+ 	tx_desc->mac_id = dp_link_vif->pdev_idx;
++	spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
+ 	ti.desc_id = tx_desc->desc_id;
+ 	ti.data_len = skb->len;
+ 	skb_cb->paddr = ti.paddr;
+@@ -373,6 +384,8 @@
+ 
+ 	dp->device_stats.tx_enqueued[ti.ring_id]++;
+ 
++	/* Account before publishing the descriptor/doorbell to the device. */
++	atomic_inc(&dp_pdev->num_tx_pending);
+ 	ath12k_wifi7_hal_tx_cmd_desc_setup(ab, hal_tcl_desc, &ti);
+ 
+ 	ath12k_hal_srng_access_end(ab, tcl_ring);
+@@ -381,8 +394,6 @@
+ 
+ 	ath12k_dbg_dump(ab, ATH12K_DBG_DP_TX, NULL, "dp tx msdu: ",
+ 			skb->data, skb->len);
+-
+-	atomic_inc(&dp_pdev->num_tx_pending);
+ 
+ 	return 0;
+ 
+@@ -426,6 +437,7 @@
+ 	struct sk_buff *msdu = desc_params->skb;
+ 	s32 noise_floor;
+ 	struct ieee80211_tx_status status = {};
++	struct ieee80211_sta *sta = ath12k_dp_tx_find_sta(&desc_params->peer);
+ 	struct ath12k_dp_link_peer *peer;
+ 	struct ath12k_pdev_dp *dp_pdev;
+ 	u8 pdev_id;
+@@ -438,6 +450,7 @@
+ 	rcu_read_lock();
+ 	dp_pdev = ath12k_dp_to_pdev_dp(dp, pdev_id);
+ 	if (!dp_pdev) {
++		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		rcu_read_unlock();
+ 		return;
+ 	}
+@@ -454,7 +467,7 @@
+ 		dev_kfree_skb_any(desc_params->skb_ext_desc);
+ 	}
+ 
+-	vif = skb_cb->vif;
++	vif = desc_params->peer.vif;
+ 	if (vif) {
+ 		ahvif = ath12k_vif_to_ahvif(vif);
+ 		arvif = rcu_dereference(ahvif->link[skb_cb->link_id]);
+@@ -493,10 +506,10 @@
+ 	if (!peer || !peer->sta) {
+ 		ath12k_dbg(ab, ATH12K_DBG_DATA,
+ 			   "dp_tx: failed to find the peer with peer_id %d\n", peer_id);
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
++		ath12k_dp_tx_drop(desc_params->peer.hw, sta, msdu);
+ 		goto exit;
+ 	} else {
+-		status.sta = peer->sta;
++		status.sta = sta;
+ 	}
+ 
+ 	status.info = info;
+@@ -541,12 +554,12 @@
+ 		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		break;
+ 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_MEC_NOTIFY:
+-		/* This event is to be handled only when the driver decides to
+-		 * use WDS offload functionality.
+-		 */
++		/* This path has already taken ownership of a valid TX descriptor. */
++		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		break;
+ 	default:
+ 		ath12k_warn(dp->ab, "Unknown htt wbm tx status %d\n", wbm_status);
++		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		break;
+ 	}
+ }
+@@ -558,8 +571,6 @@
+ 	struct ath12k_dp_link_peer *peer;
+ 	struct ath12k_link_sta *arsta;
+ 	struct rate_info txrate = {};
+-	struct ieee80211_sta *sta;
+-	struct ath12k_sta *ahsta;
+ 	u16 rate, ru_tones;
+ 	u8 rate_idx = 0;
+ 	int ret;
+@@ -571,13 +582,9 @@
+ 		return;
+ 	}
+ 
+-	spin_lock_bh(&dp->dp_lock);
+-
+-	sta = peer->sta;
+-	ahsta = ath12k_sta_to_ahsta(sta);
+-	arsta = &ahsta->deflink;
+-
+-	spin_unlock_bh(&dp->dp_lock);
++	arsta = ath12k_dp_link_peer_to_link_sta(dp->ab, peer);
++	if (!arsta)
++		return;
+ 
+ 	/* This is to prefer choose the real NSS value arsta->last_txrate.nss,
+ 	 * if it is invalid, then choose the NSS value while assoc.
+@@ -687,14 +694,18 @@
+ 	struct sk_buff *msdu = desc_params->skb;
+ 	s32 noise_floor;
+ 	struct ieee80211_tx_status status = {};
++	struct ieee80211_sta *sta = ath12k_dp_tx_find_sta(&desc_params->peer);
+ 	struct ieee80211_rate_status status_rate = {};
+ 	struct ath12k_dp_link_peer *peer;
+ 	struct rate_info rate;
+ 
+ 	if (WARN_ON_ONCE(ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_TQM)) {
+-		/* Must not happen */
++		ath12k_dp_tx_free_txbuf(dp, &dp->tx_ring[ring], desc_params);
+ 		return;
+ 	}
++
++	if (atomic_dec_and_test(&dp_pdev->num_tx_pending))
++		wake_up(&dp_pdev->tx_empty_waitq);
+ 
+ 	skb_cb = ATH12K_SKB_CB(msdu);
+ 	dp->device_stats.tx_completed[ring]++;
+@@ -709,16 +720,16 @@
+ 	rcu_read_lock();
+ 
+ 	if (!rcu_dereference(ab->pdevs_active[dp_pdev->mac_id])) {
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
++		ath12k_dp_tx_drop(desc_params->peer.hw, sta, msdu);
+ 		goto exit;
+ 	}
+ 
+-	if (!skb_cb->vif) {
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
++	if (!desc_params->peer.vif) {
++		ath12k_dp_tx_drop(desc_params->peer.hw, sta, msdu);
+ 		goto exit;
+ 	}
+ 
+-	vif = skb_cb->vif;
++	vif = desc_params->peer.vif;
+ 	if (vif) {
+ 		ahvif = ath12k_vif_to_ahvif(vif);
+ 		arvif = rcu_dereference(ahvif->link[skb_cb->link_id]);
+@@ -768,7 +779,7 @@
+ 		 * hence drop the frame; do not update the status of frame to
+ 		 * the upper layer
+ 		 */
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
++		ath12k_dp_tx_drop(desc_params->peer.hw, sta, msdu);
+ 		goto exit;
+ 	default:
+ 		ath12k_dbg(ab, ATH12K_DBG_DP_TX, "tx frame is not acked status %d\n",
+@@ -788,20 +799,27 @@
+ 		ath12k_err(ab,
+ 			   "dp_tx: failed to find the peer with peer_id %d\n",
+ 			   ts->peer_id);
+-		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
++		ath12k_dp_tx_drop(desc_params->peer.hw, sta, msdu);
+ 		goto exit;
+ 	}
+ 
+-	status.sta = peer->sta;
++	status.sta = sta;
+ 	status.info = info;
+ 	status.skb = msdu;
++	spin_lock_bh(&dp->dp_lock);
+ 	rate = peer->last_txrate;
++	/* Without PPDU stats, completion still provides an estimate. */
++	if (!cfg80211_calculate_bitrate(&rate))
++		rate = peer->txrate;
++	spin_unlock_bh(&dp->dp_lock);
+ 
+ 	status_rate.rate_idx = rate;
+ 	status_rate.try_count = 1;
+ 
+-	status.rates = &status_rate;
+-	status.n_rates = 1;
++	if (sta == peer->sta) {
++		status.rates = &status_rate;
++		status.n_rates = 1;
++	}
+ 	ieee80211_tx_status_ext(ath12k_pdev_dp_to_hw(dp_pdev), &status);
+ 
+ exit:
+@@ -845,7 +863,8 @@
+ 	}
+ }
+ 
+-void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
++int ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id,
++					  int budget)
+ {
+ 	struct ath12k_base *ab = dp->ab;
+ 	struct ath12k_pdev_dp *dp_pdev;
+@@ -860,6 +879,12 @@
+ 	u64 desc_va;
+ 	enum hal_wbm_rel_src_module buf_rel_source;
+ 	enum hal_wbm_tqm_rel_reason rel_status;
++	int work_done = 0, copied = 0;
++
++	guard(rcu)();
++
++	if (budget <= 0)
++		return 0;
+ 
+ 	spin_lock_bh(&status_ring->lock);
+ 
+@@ -867,6 +892,9 @@
+ 
+ 	while (ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_head) !=
+ 	       tx_ring->tx_status_tail) {
++		if (copied++ >= budget)
++			break;
++
+ 		desc = ath12k_hal_srng_dst_get_next_entry(ab, status_ring);
+ 		if (!desc)
+ 			break;
+@@ -892,6 +920,10 @@
+ 	       tx_ring->tx_status_head) {
+ 		struct hal_wbm_completion_ring_tx *tx_status;
+ 		u32 desc_id;
++
++		if (work_done >= budget)
++			break;
++		work_done++;
+ 
+ 		tx_ring->tx_status_tail =
+ 			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
+@@ -915,9 +947,9 @@
+ 			continue;
+ 		}
+ 
+-		desc_params.mac_id = tx_desc->mac_id;
+-		desc_params.skb = tx_desc->skb;
+-		desc_params.skb_ext_desc = tx_desc->skb_ext_desc;
++		ath12k_dp_tx_complete_txbuf(dp, tx_desc, &desc_params);
++		if (WARN_ON_ONCE(!desc_params.skb))
++			continue;
+ 
+ 		/* Find the HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE value */
+ 		buf_rel_source = le32_get_bits(tx_status->info0,
+@@ -928,10 +960,6 @@
+ 					   HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);
+ 		dp->device_stats.tqm_rel_reason[rel_status]++;
+ 
+-		/* Release descriptor as soon as extracting necessary info
+-		 * to reduce contention
+-		 */
+-		ath12k_dp_tx_release_txbuf(dp, tx_desc, tx_desc->pool_id);
+ 		if (ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW) {
+ 			ath12k_dp_tx_process_htt_tx_complete(dp, (void *)tx_status,
+ 							     tx_ring, &desc_params);
+@@ -944,17 +972,20 @@
+ 
+ 		dp_pdev = ath12k_dp_to_pdev_dp(dp, pdev_idx);
+ 		if (!dp_pdev) {
++			ath12k_dp_tx_free_txbuf(dp, tx_ring, &desc_params);
+ 			rcu_read_unlock();
+ 			continue;
+ 		}
+-
+-		if (atomic_dec_and_test(&dp_pdev->num_tx_pending))
+-			wake_up(&dp_pdev->tx_empty_waitq);
+ 
+ 		ath12k_wifi7_dp_tx_complete_msdu(dp_pdev, &desc_params, &ts,
+ 						 tx_ring->tcl_data_ring_id);
+ 		rcu_read_unlock();
+ 	}
++
++	if (work_done)
++		ath12k_wifi7_mac_tx_push_pending(dp);
++
++	return work_done;
+ }
+ 
+ u32 ath12k_wifi7_dp_tx_get_vdev_bank_config(struct ath12k_base *ab,
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
+@@ -8,9 +8,11 @@
+ #define ATH12K_DP_TX_WIFI7_H
+ 
+ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
+-		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
++		       struct ath12k_link_sta *arsta, struct ieee80211_sta *sta,
++		       struct sk_buff *skb,
+ 		       bool gsn_valid, int mcbc_gsn, bool is_mcast);
+-void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id);
++int ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id,
++					  int budget);
+ u32 ath12k_wifi7_dp_tx_get_vdev_bank_config(struct ath12k_base *ab,
+ 					    struct ath12k_link_vif *arvif);
+ #endif
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -10,6 +10,7 @@
+ 
+ #include "../debug.h"
+ #include "../core.h"
++#include "../dp_tx.h"
+ #include "../ce.h"
+ #include "ce.h"
+ #include "../hw.h"
+@@ -49,7 +50,7 @@
+ 	return 0;
+ }
+ 
+-static u8 ath12k_wifi7_hw_get_ring_selector_qcn9274(struct sk_buff *skb)
++static u8 ath12k_wifi7_hw_get_ring_selector_qcn9274(u8 ac)
+ {
+ 	return smp_processor_id();
+ }
+@@ -83,9 +84,9 @@
+ 	return mac_id;
+ }
+ 
+-static u8 ath12k_wifi7_hw_get_ring_selector_wcn7850(struct sk_buff *skb)
+-{
+-	return skb_get_queue_mapping(skb);
++static u8 ath12k_wifi7_hw_get_ring_selector_wcn7850(u8 ac)
++{
++	return ac;
+ }
+ 
+ static bool ath12k_wifi7_dp_srng_is_comp_ring_wcn7850(int ring_num)
+@@ -929,7 +930,7 @@
+ 	struct ath12k_dp *tmp_dp;
+ 
+ 	if (ahvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
+-		ieee80211_free_txskb(hw, skb);
++		ath12k_dp_tx_drop(hw, sta, skb);
+ 		return;
+ 	}
+ 
+@@ -946,7 +947,7 @@
+ 	if (ieee80211_vif_is_mld(vif)) {
+ 		link_id = ath12k_mac_get_tx_link(sta, vif, link_id, skb, info_flags);
+ 		if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS) {
+-			ieee80211_free_txskb(hw, skb);
++			ath12k_dp_tx_drop(hw, sta, skb);
+ 			return;
+ 		}
+ 	} else {
+@@ -960,7 +961,7 @@
+ 	if (!arvif || !arvif->ar) {
+ 		ath12k_warn(ahvif->ah, "failed to find arvif link id %u for frame transmission",
+ 			    link_id);
+-		ieee80211_free_txskb(hw, skb);
++		ath12k_dp_tx_drop(hw, sta, skb);
+ 		return;
+ 	}
+ 
+@@ -986,7 +987,7 @@
+ 		if (ret) {
+ 			ath12k_warn(ar->ab, "failed to queue management frame %d\n",
+ 				    ret);
+-			ieee80211_free_txskb(hw, skb);
++			ath12k_dp_tx_drop(hw, sta, skb);
+ 		}
+ 		return;
+ 	}
+@@ -1006,7 +1007,7 @@
+ 
+ 	dp_pdev = ath12k_dp_to_pdev_dp(ar->ab->dp, ar->pdev_idx);
+ 	if (!dp_pdev) {
+-		ieee80211_free_txskb(hw, skb);
++		ath12k_dp_tx_drop(hw, sta, skb);
+ 		return;
+ 	}
+ 
+@@ -1020,10 +1021,11 @@
+ 	if (!vif->valid_links || !is_mcast || is_dvlan ||
+ 	    (skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) ||
+ 	    test_bit(ATH12K_FLAG_RAW_MODE, &ar->ab->dev_flags)) {
+-		ret = ath12k_wifi7_dp_tx(dp_pdev, arvif, arsta, skb, false, 0, is_mcast);
++		ret = ath12k_wifi7_dp_tx(dp_pdev, arvif, arsta, sta, skb,
++					 false, 0, is_mcast);
+ 		if (unlikely(ret)) {
+ 			ath12k_warn(ar->ab, "failed to transmit frame %d\n", ret);
+-			ieee80211_free_txskb(ar->ah->hw, skb);
++			ath12k_dp_tx_drop(hw, sta, skb);
+ 			return;
+ 		}
+ 	} else {
+@@ -1049,6 +1051,11 @@
+ 				continue;
+ 			}
+ 
++			/* MLD multicast has no default-link rate/airtime charge.
++			 * The original owns any charge; never refund a copied one.
++			 */
++			ieee80211_info_set_tx_time_est(IEEE80211_SKB_CB(msdu_copied), 0);
++
+ 			ath12k_mlo_mcast_update_tx_link_address(vif, link_id,
+ 								msdu_copied,
+ 								info_flags);
+@@ -1077,7 +1084,7 @@
+ 					    "failed to find peer for vdev_id 0x%X addr %pM link_map 0x%X\n",
+ 					    tmp_arvif->vdev_id, tmp_arvif->bssid,
+ 					    ahvif->links_map);
+-				dev_kfree_skb_any(msdu_copied);
++				ath12k_dp_tx_drop(hw, sta, msdu_copied);
+ 				continue;
+ 			}
+ 
+@@ -1094,7 +1101,7 @@
+ 			spin_unlock_bh(&tmp_dp->dp_lock);
+ 
+ skip_peer_find:
+-			ret = ath12k_wifi7_dp_tx(tmp_dp_pdev, tmp_arvif, arsta,
++			ret = ath12k_wifi7_dp_tx(tmp_dp_pdev, tmp_arvif, arsta, sta,
+ 						 msdu_copied, true, mcbc_gsn, is_mcast);
+ 			if (unlikely(ret)) {
+ 				if (ret == -ENOMEM) {
+@@ -1111,16 +1118,195 @@
+ 						    ret);
+ 				}
+ 
+-				dev_kfree_skb_any(msdu_copied);
++				ath12k_dp_tx_drop(hw, sta, msdu_copied);
+ 			}
+ 		}
+-		ieee80211_free_txskb(ar->ah->hw, skb);
++		ath12k_dp_tx_drop(hw, sta, skb);
++	}
++}
++
++/* A full ring/pool may be owned by another AC or hardware on this DP.
++ * Only wait when there is a completion which can return the resource.
++ * The caller holds RCU and a hardware TXQ lock, with BH disabled.
++ */
++static bool ath12k_wifi7_dp_has_pending(struct ath12k_dp *dp)
++{
++	struct ath12k_pdev_dp *dp_pdev;
++	int i;
++
++	for (i = 0; i < dp->ab->num_radios; i++) {
++		dp_pdev = ath12k_dp_to_pdev_dp(dp, i);
++		if (dp_pdev && atomic_read(&dp_pdev->num_tx_pending) > 0)
++			return true;
++	}
++
++	return false;
++}
++
++static bool ath12k_wifi7_tx_ring_has_room(struct ath12k *ar, u8 ac)
++{
++	struct ath12k_dp *dp = ar->ab->dp;
++	struct dp_tx_ring *tx_ring;
++	struct hal_srng *tcl_ring;
++	u8 selector, ring_id;
++	int i, rings, num_free;
++
++	selector = dp->hw_params->hw_ops->get_ring_selector(ac);
++	rings = dp->hw_params->tcl_ring_retry ? dp->hw_params->max_tx_ring : 1;
++	for (i = 0; i < rings; i++) {
++		ring_id = (selector + i) % dp->hw_params->max_tx_ring;
++		tx_ring = &dp->tx_ring[ring_id];
++		tcl_ring = &dp->hal->srng_list[tx_ring->tcl_data_ring.ring_id];
++		spin_lock_bh(&tcl_ring->lock);
++		num_free = ath12k_hal_srng_src_num_free(ar->ab, tcl_ring, true);
++		spin_unlock_bh(&tcl_ring->lock);
++		if (num_free)
++			return true;
++	}
++
++	return false;
++}
++
++static int ath12k_wifi7_mac_txq_check_room(struct ieee80211_txq *txq)
++{
++	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(txq->vif);
++	struct ath12k_sta *ahsta;
++	struct ath12k_link_vif *arvif;
++	struct ath12k_dp *dp;
++	struct ath12k *ar;
++	unsigned long links;
++	u8 pool_id = txq->ac & (ATH12K_HW_MAX_QUEUES - 1);
++	int link_id;
++	bool pool_empty, ring_ready;
++
++	/* Match mac_get_tx_link(): station data enters its primary host
++	 * queue; firmware still selects the over-the-air MLO link. Multicast
++	 * without a station may be replicated to every active host link.
++	 */
++	if (ieee80211_vif_is_mld(txq->vif) && txq->sta) {
++		ahsta = ath12k_sta_to_ahsta(txq->sta);
++		link_id = txq->sta->mlo ? ahsta->assoc_link_id : ahsta->deflink.link_id;
++		if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
++			return -ESHUTDOWN;
++		links = BIT(link_id);
++	} else {
++		links = ieee80211_vif_is_mld(txq->vif) ? ahvif->links_map : BIT(0);
++	}
++	if (txq->vif->type == NL80211_IFTYPE_P2P_DEVICE)
++		links = BIT(ATH12K_FIRST_SCAN_LINK);
++
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		arvif = rcu_dereference(ahvif->link[link_id]);
++		if (!arvif || !arvif->ar)
++			return -ESHUTDOWN;
++
++		ar = arvif->ar;
++		if (unlikely(test_bit(ATH12K_FLAG_CRASH_FLUSH,
++				      &ar->ab->dev_flags)))
++			return -ESHUTDOWN;
++
++		dp = ar->ab->dp;
++
++		spin_lock_bh(&dp->tx_desc_lock[pool_id]);
++		pool_empty = list_empty(&dp->tx_desc_free_list[pool_id]);
++		spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
++
++		ring_ready = ath12k_wifi7_tx_ring_has_room(ar, txq->ac);
++
++		/* Another producer may still take the last slot after this check.
++		 * Its refusal is dropped with its credit, as on the direct path.
++		 * With no frame pending, do not wait for a nonexistent completion.
++		 */
++		if ((pool_empty || !ring_ready) && ath12k_wifi7_dp_has_pending(dp))
++			return -ENOSPC;
++	}
++
++	return links ? 0 : -ESHUTDOWN;
++}
++
++static int ath12k_wifi7_mac_tx_push_txq(struct ieee80211_hw *hw,
++					struct ieee80211_txq *txq)
++{
++	struct ieee80211_tx_control control = {
++		.sta = txq->sta,
++	};
++	struct sk_buff *skb;
++	int ret;
++
++	for (;;) {
++		ret = ath12k_wifi7_mac_txq_check_room(txq);
++		if (ret)
++			return ret;
++
++		skb = ieee80211_tx_dequeue(hw, txq);
++		if (!skb)
++			return 0;
++
++		ath12k_wifi7_mac_op_tx(hw, &control, skb);
++	}
++}
++
++static void ath12k_wifi7_mac_schedule_txq(struct ieee80211_hw *hw, u8 ac)
++{
++	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
++	struct ieee80211_txq *txq;
++	int ret;
++
++	spin_lock_bh(&ah->txq_lock[ac]);
++	ieee80211_txq_schedule_start(hw, ac);
++	while ((txq = ieee80211_next_txq(hw, ac))) {
++		ret = ath12k_wifi7_mac_tx_push_txq(hw, txq);
++		ieee80211_return_txq(hw, txq, false);
++		if (ret == -ENOSPC)
++			break;
++	}
++	ieee80211_txq_schedule_end(hw, ac);
++	spin_unlock_bh(&ah->txq_lock[ac]);
++}
++
++static void ath12k_wifi7_mac_op_wake_tx_queue(struct ieee80211_hw *hw,
++					      struct ieee80211_txq *txq)
++{
++	guard(rcu)();
++
++	ath12k_wifi7_mac_schedule_txq(hw, txq->ac);
++}
++
++/* Every completion refills every AC on the shared DP. This also covers an
++ * AC/hardware with no frame of its own in flight, waiting for a shared pool.
++ * No resource lock is held while acquiring the hardware scheduling lock.
++ * Its serialization closes the last-completion versus full-queue race:
++ * a completion either runs after the stopped round or the round sees room.
++ */
++void ath12k_wifi7_mac_tx_push_pending(struct ath12k_dp *dp)
++{
++	struct ath12k_hw *done[MAX_RADIOS];
++	struct ath12k_pdev *pdev;
++	struct ath12k_hw *ah;
++	int i, j, ac, n_done = 0;
++
++	lockdep_assert_in_rcu_read_lock();
++	for (i = 0; i < dp->ab->num_radios; i++) {
++		pdev = rcu_dereference(dp->ab->pdevs_active[i]);
++		if (!pdev)
++			continue;
++
++		ah = pdev->ar->ah;
++		for (j = 0; j < n_done; j++)
++			if (done[j] == ah)
++				break;
++		if (j < n_done)
++			continue;
++		done[n_done++] = ah;
++
++		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
++			ath12k_wifi7_mac_schedule_txq(ah->hw, ac);
+ 	}
+ }
+ 
+ static const struct ieee80211_ops ath12k_ops_wifi7 = {
+ 	.tx				= ath12k_wifi7_mac_op_tx,
+-	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
++	.wake_tx_queue			= ath12k_wifi7_mac_op_wake_tx_queue,
+ 	.start                          = ath12k_mac_op_start,
+ 	.stop                           = ath12k_mac_op_stop,
+ 	.reconfig_complete              = ath12k_mac_op_reconfig_complete,
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.h
+@@ -8,6 +8,8 @@
+ #define ATH12K_WIFI7_HW_H
+ 
+ struct ath12k_base;
++struct ath12k_dp;
++void ath12k_wifi7_mac_tx_push_pending(struct ath12k_dp *dp);
+ int ath12k_wifi7_hw_init(struct ath12k_base *ab);
+ 
+ #endif /* ATH12K_WIFI7_HW_H */
