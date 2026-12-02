@@ -1,0 +1,20 @@
+Subject: [DIAGNOSTIC ONLY] wifi: ath12k: isolate native RX decapsulation
+
+Suppress only the advertised RX decapsulation-offload capability so
+mac80211 requests NATIVE_WIFI through the existing per-vdev WMI path.
+Keep TX encapsulation offload and the PPE/AQL/BQL settings unchanged.
+
+This is a controlled diagnostic experiment on source493c5a6249ba,
+not a fix or a production default. Native receive support is present in
+wifi7/common RX, but firmware behavior still requires a separate test.
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -14900,7 +14900,6 @@
+ 
+ 	if (test_bit(WMI_TLV_SERVICE_ETH_OFFLOAD, ar->wmi->wmi_ab->svc_map)) {
+ 		ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
+-		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
+ 	}
+ 
+ 	if (cap->nss_ratio_enabled)

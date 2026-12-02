@@ -11,6 +11,7 @@ on:
     branches-ignore:
       - master
       - be7000-dev
+      - "diag/**"
 
 permissions:
   contents: read

@@ -2,7 +2,7 @@ name: Build OpenWrt for BE7000 NAND
 
 on:
   push:
-    branches: [be7000-dev]
+    branches: [be7000-dev, diag/rx-native-140]
 
 permissions:
   contents: read

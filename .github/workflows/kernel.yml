@@ -20,6 +20,7 @@ on:
     branches-ignore:
       - master
       - be7000-dev
+      - "diag/**"
   workflow_dispatch:
 
 permissions:
