@@ -1,0 +1,122 @@
+Subject: [LAB] wifi: ath12k: count ACK/BA independently of rate stats
+
+HTT reports carry ACK/BA counters in their own TLV. Count those
+reports once per cached PPDU user without requiring a rate TLV or a
+recognized PHY rate. Expose the number of reports without a rate
+TLV to show whether that filter affected the measurement.
+
+This only changes the lab counters. Firmware may emit a subset of
+completions or report a peer ID that cannot be resolved to a link.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.h
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.h
+@@ -114,6 +114,7 @@
+ 	u64 tx_acked_bytes;
+ 	u64 tx_acked_msdus;
+ 	u64 tx_ack_ba_reports;
++	u64 tx_ack_ba_no_rate;
+ #endif
+ 	u8 rssi_comb;
+ 	struct ewma_avg_rssi avg_rssi;
+--- a/drivers/net/wireless/ath/ath12k/dp_htt.c
++++ b/drivers/net/wireless/ath/ath12k/dp_htt.c
+@@ -182,6 +182,34 @@
+ 	}
+ 	return 0;
+ }
++
++#ifdef CPTCFG_ATH12K_DEBUGFS
++static void
++ath12k_count_tx_ack_ba(struct ath12k_pdev_dp *dp_pdev,
++		       const struct htt_ppdu_user_stats *stats)
++{
++	const struct htt_ppdu_stats_usr_cmpltn_ack_ba_status *ack = &stats->ack_ba;
++	struct ath12k_dp_link_peer *peer;
++
++	if (!(stats->tlv_flags & BIT(HTT_PPDU_STATS_TAG_USR_COMPLTN_ACK_BA_STATUS)) ||
++	    le32_get_bits(ack->info, HTT_PPDU_STATS_ACK_BA_INFO_TID_NUM) >=
++	    HTT_PPDU_STATS_NON_QOS_TID)
++		return;
++
++	guard(rcu)();
++	peer = ath12k_dp_link_peer_find_by_peerid(dp_pdev,
++						  le16_to_cpu(ack->sw_peer_id));
++	if (!peer || !peer->sta)
++		return;
++
++	guard(spinlock_bh)(&dp_pdev->dp->dp_lock);
++	peer->tx_acked_bytes += le32_to_cpu(ack->success_bytes);
++	peer->tx_acked_msdus += le32_get_bits(ack->info, HTT_PPDU_STATS_ACK_BA_INFO_NUM_MSDU_M);
++	peer->tx_ack_ba_reports++;
++	if (!(stats->tlv_flags & BIT(HTT_PPDU_STATS_TAG_USR_RATE)))
++		peer->tx_ack_ba_no_rate++;
++}
++#endif
+ 
+ static void
+ ath12k_update_per_peer_tx_stats(struct ath12k_pdev_dp *dp_pdev,
+@@ -336,13 +364,6 @@
+ 	peer->tx_retry_count += tx_retry_count;
+ 	peer->txrate.nss = nss;
+ 	peer->tx_duration += tx_duration;
+-#ifdef CPTCFG_ATH12K_DEBUGFS
+-	if (tid < HTT_PPDU_STATS_NON_QOS_TID) {
+-		peer->tx_acked_bytes += succ_bytes;
+-		peer->tx_acked_msdus += succ_pkts;
+-		peer->tx_ack_ba_reports++;
+-	}
+-#endif
+ 	memcpy(&peer->last_txrate, &peer->txrate, sizeof(struct rate_info));
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+@@ -369,8 +390,12 @@
+ {
+ 	u8 user;
+ 
+-	for (user = 0; user < HTT_PPDU_STATS_MAX_USERS - 1; user++)
++	for (user = 0; user < HTT_PPDU_STATS_MAX_USERS - 1; user++) {
++#ifdef CPTCFG_ATH12K_DEBUGFS
++		ath12k_count_tx_ack_ba(dp_pdev, &ppdu_stats->user_stats[user]);
++#endif
+ 		ath12k_update_per_peer_tx_stats(dp_pdev, ppdu_stats, user);
++	}
+ }
+ 
+ static
+--- a/drivers/net/wireless/ath/ath12k/debugfs_sta.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs_sta.c
+@@ -309,7 +309,7 @@
+ 	struct ath12k_dp_link_peer *peer;
+ 	struct ath12k_link_sta *arsta;
+ 	u8 link_id = link_sta->link_id;
+-	u64 bytes, msdus, reports;
++	u64 bytes, msdus, reports, no_rate;
+ 	struct ath12k_dp *dp;
+ 
+ 	if (!(BIT(link_id) & ahsta->links_map))
+@@ -329,11 +329,13 @@
+ 		bytes = peer->tx_acked_bytes;
+ 		msdus = peer->tx_acked_msdus;
+ 		reports = peer->tx_ack_ba_reports;
++		no_rate = peer->tx_ack_ba_no_rate;
+ 	}
+ 
+ 	return scnprintf(buf, bufsize,
+-			 "acked_bytes %llu\nacked_msdus %llu\nack_ba_reports %llu\n",
+-			 bytes, msdus, reports);
++			 "acked_bytes %llu\nacked_msdus %llu\nack_ba_reports %llu\n"
++			 "ack_ba_reports_without_rate %llu\n",
++			 bytes, msdus, reports, no_rate);
+ }
+ 
+ static ssize_t ath12k_dbg_sta_read_tx_ack_ba(struct file *file,
+@@ -343,7 +345,7 @@
+ 	struct ieee80211_link_sta *link_sta = file->private_data;
+ 	struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(link_sta->sta);
+ 	struct wiphy *wiphy = ahsta->ahvif->ah->hw->wiphy;
+-	char buf[128];
++	char buf[192];
+ 
+ 	return wiphy_locked_debugfs_read(wiphy, file, buf, sizeof(buf),
+ 					user_buf, count, ppos,

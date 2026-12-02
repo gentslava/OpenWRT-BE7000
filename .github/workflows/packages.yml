@@ -20,6 +20,7 @@ on:
     branches-ignore:
       - master
       - be7000-dev
+      - lab/be7000-mlo-ack
   workflow_dispatch:
 
 permissions:

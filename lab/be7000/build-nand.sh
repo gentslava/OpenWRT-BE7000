@@ -17,7 +17,7 @@ test "$source_commit" = "${GITHUB_SHA:-$source_commit}"
 bash -n "$helper"
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-printf 'r38468+136-%.10s\n' "$source_commit" > version
+printf 'r38468+137-%.10s\n' "$source_commit" > version
 
 # The local build can use OpenWrt's source toolchain without an archive.
 llvm_mode=source
@@ -55,6 +55,12 @@ make -j"$jobs" V=s
 installed_helper=$(find build_dir -path '*/root-qualcommbe/usr/libexec/be7000-wifi' -type f -print -quit)
 test -n "$installed_helper"
 cmp "$helper" "$installed_helper"
+
+# Verify these counters are present in the Wi-Fi module shipped in this image.
+ath12k_module=$(find build_dir -path '*/root-qualcommbe/lib/modules/*/ath12k.ko' -type f -print -quit)
+test -s "$ath12k_module"
+grep -aqF tx_ack_ba "$ath12k_module"
+grep -aqF ack_ba_reports_without_rate "$ath12k_module"
 
 images=bin/targets/qualcommbe/ipq95xx
 test -s "$images/packages/kernel-$base_kernel.apk"

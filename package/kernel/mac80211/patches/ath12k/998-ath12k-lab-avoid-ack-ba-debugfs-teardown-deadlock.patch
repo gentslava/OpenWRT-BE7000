@@ -1,0 +1,76 @@
+Subject: [PATCH] wifi: ath12k: make ACK/BA debugfs reads cancellable
+
+The link station debugfs entry can be removed while holding the wiphy
+mutex. A read that blocks on that mutex prevents debugfs removal from
+draining the active file operation. Route reads through the cfg80211
+helper, which cancels pending wiphy work when the entry is removed.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/debugfs_sta.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs_sta.c
+@@ -300,27 +300,22 @@
+ 	.llseek = default_llseek,
+ };
+ 
+-static ssize_t ath12k_dbg_sta_dump_tx_ack_ba(struct file *file,
+-					    char __user *user_buf,
+-					    size_t count, loff_t *ppos)
++static ssize_t ath12k_dbg_sta_dump_tx_ack_ba(struct wiphy *wiphy,
++					     struct file *file, char *buf,
++					     size_t bufsize, void *data)
+ {
+-	struct ieee80211_link_sta *link_sta = file->private_data;
++	struct ieee80211_link_sta *link_sta = data;
+ 	struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(link_sta->sta);
+-	struct ath12k_hw *ah = ahsta->ahvif->ah;
+ 	struct ath12k_dp_link_peer *peer;
+ 	struct ath12k_link_sta *arsta;
+ 	u8 link_id = link_sta->link_id;
+ 	u64 bytes, msdus, reports;
+ 	struct ath12k_dp *dp;
+-	char buf[128];
+-	int len;
+ 
+-	guard(wiphy)(ah->hw->wiphy);
+-
+ 	if (!(BIT(link_id) & ahsta->links_map))
+ 		return -ENOENT;
+ 
+-	arsta = wiphy_dereference(ah->hw->wiphy, ahsta->link[link_id]);
++	arsta = wiphy_dereference(wiphy, ahsta->link[link_id]);
+ 	if (!arsta || !arsta->arvif->ar)
+ 		return -ENOENT;
+ 
+@@ -336,15 +331,27 @@
+ 		reports = peer->tx_ack_ba_reports;
+ 	}
+ 
+-	len = scnprintf(buf, sizeof(buf),
+-			"acked_bytes %llu\nacked_msdus %llu\nack_ba_reports %llu\n",
+-			bytes, msdus, reports);
++	return scnprintf(buf, bufsize,
++			 "acked_bytes %llu\nacked_msdus %llu\nack_ba_reports %llu\n",
++			 bytes, msdus, reports);
++}
+ 
+-	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++static ssize_t ath12k_dbg_sta_read_tx_ack_ba(struct file *file,
++					     char __user *user_buf,
++					     size_t count, loff_t *ppos)
++{
++	struct ieee80211_link_sta *link_sta = file->private_data;
++	struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(link_sta->sta);
++	struct wiphy *wiphy = ahsta->ahvif->ah->hw->wiphy;
++	char buf[128];
++
++	return wiphy_locked_debugfs_read(wiphy, file, buf, sizeof(buf),
++					user_buf, count, ppos,
++					ath12k_dbg_sta_dump_tx_ack_ba, link_sta);
+ }
+ 
+ static const struct file_operations fops_tx_ack_ba = {
+-	.read = ath12k_dbg_sta_dump_tx_ack_ba,
++	.read = ath12k_dbg_sta_read_tx_ack_ba,
+ 	.open = simple_open,
+ 	.owner = THIS_MODULE,
+ 	.llseek = default_llseek,

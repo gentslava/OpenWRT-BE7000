@@ -1,0 +1,111 @@
+Subject: [LAB] wifi: ath12k: count firmware-reported QoS TX ACK/BA by link peer
+
+Host TX enqueues on the association link before the firmware chooses an
+air link. Count the bytes and MSDUs that firmware reports as successful
+in the HTT PPDU QoS ACK/BA statistics, grouped by the reported link
+peer. Export the counters alongside existing per-link station debugfs
+data. Use single-link positive controls to verify firmware reporting.
+
+This measures firmware reports, including which peer they are attributed
+to. It does not change any TX, rate control, link selection or firmware
+behavior. Reports are not assumed to include every successful frame.
+
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.h
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.h
+@@ -109,6 +109,12 @@
+ 	struct rate_info last_txrate;
+ 	u64 rx_duration;
+ 	u64 tx_duration;
++#ifdef CPTCFG_ATH12K_DEBUGFS
++	/* Firmware ACK/BA QoS counters, protected by dp->dp_lock. */
++	u64 tx_acked_bytes;
++	u64 tx_acked_msdus;
++	u64 tx_ack_ba_reports;
++#endif
+ 	u8 rssi_comb;
+ 	struct ewma_avg_rssi avg_rssi;
+ 	struct ath12k_dp_peer_stats peer_stats;
+--- a/drivers/net/wireless/ath/ath12k/dp_htt.c
++++ b/drivers/net/wireless/ath/ath12k/dp_htt.c
+@@ -336,6 +336,13 @@
+ 	peer->tx_retry_count += tx_retry_count;
+ 	peer->txrate.nss = nss;
+ 	peer->tx_duration += tx_duration;
++#ifdef CPTCFG_ATH12K_DEBUGFS
++	if (tid < HTT_PPDU_STATS_NON_QOS_TID) {
++		peer->tx_acked_bytes += succ_bytes;
++		peer->tx_acked_msdus += succ_pkts;
++		peer->tx_ack_ba_reports++;
++	}
++#endif
+ 	memcpy(&peer->last_txrate, &peer->txrate, sizeof(struct rate_info));
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+--- a/drivers/net/wireless/ath/ath12k/debugfs_sta.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs_sta.c
+@@ -300,6 +300,56 @@
+ 	.llseek = default_llseek,
+ };
+ 
++static ssize_t ath12k_dbg_sta_dump_tx_ack_ba(struct file *file,
++					    char __user *user_buf,
++					    size_t count, loff_t *ppos)
++{
++	struct ieee80211_link_sta *link_sta = file->private_data;
++	struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(link_sta->sta);
++	struct ath12k_hw *ah = ahsta->ahvif->ah;
++	struct ath12k_dp_link_peer *peer;
++	struct ath12k_link_sta *arsta;
++	u8 link_id = link_sta->link_id;
++	u64 bytes, msdus, reports;
++	struct ath12k_dp *dp;
++	char buf[128];
++	int len;
++
++	guard(wiphy)(ah->hw->wiphy);
++
++	if (!(BIT(link_id) & ahsta->links_map))
++		return -ENOENT;
++
++	arsta = wiphy_dereference(ah->hw->wiphy, ahsta->link[link_id]);
++	if (!arsta || !arsta->arvif->ar)
++		return -ENOENT;
++
++	dp = ath12k_ab_to_dp(arsta->arvif->ar->ab);
++
++	scoped_guard(spinlock_bh, &dp->dp_lock) {
++		peer = ath12k_dp_link_peer_find_by_addr(dp, arsta->addr);
++		if (!peer)
++			return -ENOENT;
++
++		bytes = peer->tx_acked_bytes;
++		msdus = peer->tx_acked_msdus;
++		reports = peer->tx_ack_ba_reports;
++	}
++
++	len = scnprintf(buf, sizeof(buf),
++			"acked_bytes %llu\nacked_msdus %llu\nack_ba_reports %llu\n",
++			bytes, msdus, reports);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static const struct file_operations fops_tx_ack_ba = {
++	.read = ath12k_dbg_sta_dump_tx_ack_ba,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
+ void ath12k_debugfs_link_sta_op_add(struct ieee80211_hw *hw,
+ 				    struct ieee80211_vif *vif,
+ 				    struct ieee80211_link_sta *link_sta,
+@@ -312,6 +362,8 @@
+ 	ar = ath12k_get_ar_by_vif(hw, vif, link_sta->link_id);
+ 	if (!ar)
+ 		return;
++
++	debugfs_create_file("tx_ack_ba", 0400, dir, link_sta, &fops_tx_ack_ba);
+ 
+ 	if (ath12k_debugfs_is_extd_rx_stats_enabled(ar)) {
+ 		debugfs_create_file("rx_stats", 0400, dir, link_sta,
